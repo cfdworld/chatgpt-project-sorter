@@ -1,11 +1,10 @@
 
 // ==UserScript==
 // @name         ChatGPT Project Sorter
-// @name:zh-CN   ChatGPT 项目名称自动排序
+// @name:zh-CN   ChatGPT 项目与聊天名称自动排序
 // @namespace    local.chatgpt.project.sort
-// @version      3.1.0
-// @description  Sort ChatGPT projects by name with scroll stability protection.
-// @description:zh-CN ChatGPT 项目自动排序，支持中文拼音、数字自然排序及滚动位置保护。
+// @version      3.3.0
+// @description  High performance project and conversation sorting
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @grant        GM_getValue
@@ -19,29 +18,17 @@
 (() => {
     'use strict';
 
-    // =========================================================
-    // 1. Configuration
-    // =========================================================
+    const P = '[data-app-action-sidebar-project-row]';
+    const W = '[data-chatgpt-project-conversation-drop-target]';
+    const C = '[data-sidebar-archive-chatgpt-id]';
+    const T = '[data-thread-title]';
+    const L = 'a[data-interactive-row-link]';
 
-    const CONFIG = Object.freeze({
-        VERSION: '3.1.0',
+    const PK = 'project_sort_mode';
+    const CK = 'project_chat_sort_mode';
 
-        ROW: '[data-app-action-sidebar-project-row]',
-
-        WRAP: '[data-chatgpt-project-conversation-drop-target]',
-
-        LABEL: 'data-app-action-sidebar-project-label',
-
-        ID: 'data-app-action-sidebar-project-id',
-
-        STORAGE_KEY: 'project_sort_mode',
-
-        DEBOUNCE: 350,
-
-        SCROLL_IDLE: 800,
-
-        MAX_DEPTH: 20
-    });
+    const DEBOUNCE = 120;
+    const SCROLL_IDLE = 400;
 
     const collator = new Intl.Collator(
         'zh-Hans-CN-u-co-pinyin',
@@ -51,122 +38,145 @@
         }
     );
 
-    let mode = GM_getValue(
-        CONFIG.STORAGE_KEY,
-        'asc'
-    );
+    const readMode = k => {
+        const v = GM_getValue(k, 'asc');
 
-    if (!['asc', 'desc', 'off'].includes(mode)) {
-        mode = 'asc';
-    }
+        return ['asc', 'desc', 'off'].includes(v)
+            ? v
+            : 'asc';
+    };
 
-    let timer = null;
-    let running = false;
-    let lastScrollTime = -Infinity;
+    let pm = readMode(PK);
+    let cm = readMode(CK);
 
-    let lastSignature = null;
-    let lastReport = null;
+    let timer;
+    let lastScroll = -Infinity;
+    let projectDirty = true;
+    let allChats = true;
 
-    let sortCount = 0;
-    let skipCount = 0;
-    let styleWriteCount = 0;
+    const dirty = new Set();
+    const chatStates = new Map();
+    const projectState = new Map();
 
-    // 保存被脚本修改的原始样式
-    const modified = new Map();
+    const stats = {
+        runs: 0,
+        writes: 0,
+        cacheHits: 0,
+        lastMs: 0,
+        maxMs: 0,
+        projectScans: 0,
+        chatScans: 0
+    };
 
-    // 为 DOM 元素分配稳定的本地编号
-    const elementIds = new WeakMap();
+    let report = [];
 
-    let nextElementId = 1;
+    const text = (el, sel) =>
+        el.querySelector(sel)?.textContent?.trim() || '';
 
-    // =========================================================
-    // 2. DOM utilities
-    // =========================================================
+    const normalize = s =>
+        String(s || '')
+            .replace(/^g-p-/, '')
+            .toLowerCase();
 
-    function getElementId(el) {
-        if (!elementIds.has(el)) {
-            elementIds.set(el, nextElementId++);
+    // =====================================================
+    // 1. 高性能公共容器识别
+    // =====================================================
+
+    function groups(rows, selector, boundary, start, info) {
+        const counts = new WeakMap();
+        const candidates = new WeakMap();
+        const result = new Map();
+
+        // 单次建立节点计数索引
+        for (const row of rows) {
+            for (let n = row; n; n = n.parentElement) {
+                counts.set(n, (counts.get(n) || 0) + 1);
+
+                if (n === boundary) break;
+            }
         }
 
-        return elementIds.get(el);
+        for (const row of rows) {
+            const data = info(row);
+
+            if (!data?.name) continue;
+
+            let item = start(row);
+
+            if (!item) continue;
+
+            for (
+                let depth = 0;
+                item && depth < 24;
+                depth++
+            ) {
+                const parent = item.parentElement;
+
+                if (
+                    !parent ||
+                    parent === boundary ||
+                    parent.matches('html,body,main,nav,aside')
+                ) {
+                    break;
+                }
+
+                if (
+                    boundary &&
+                    !boundary.contains(parent)
+                ) {
+                    break;
+                }
+
+                let c = candidates.get(parent);
+
+                // 缓存公共容器识别结果
+                if (!c) {
+                    const items = [...parent.children]
+                        .filter(x => counts.get(x) === 1);
+
+                    c = {
+                        items: new Set(items),
+
+                        valid:
+                            items.length >= 2 &&
+                            counts.get(parent) === items.length
+                    };
+
+                    candidates.set(parent, c);
+                }
+
+                if (c.valid && c.items.has(item)) {
+                    if (!result.has(parent)) {
+                        result.set(parent, new Map());
+                    }
+
+                    result.get(parent).set(item, data);
+
+                    break;
+                }
+
+                if (counts.get(parent) !== 1) {
+                    break;
+                }
+
+                item = parent;
+            }
+        }
+
+        return result;
     }
 
-    function getProjectName(row) {
-        return (
-            row.querySelector('[data-marquee-content]')
-                ?.textContent ||
-            row.getAttribute(CONFIG.LABEL) ||
-            row.textContent ||
-            ''
-        ).trim();
-    }
+    // =====================================================
+    // 2. 增量 CSS 样式管理
+    // =====================================================
 
-    function getProjectId(row) {
-        return (
-            row.getAttribute(CONFIG.ID) ||
-            String(getElementId(row))
-        );
-    }
-
-    function countProjects(el) {
-        return el.querySelectorAll(CONFIG.ROW).length +
-            Number(el.matches(CONFIG.ROW));
-    }
-
-    // =========================================================
-    // 3. Incremental CSS management
-    // =========================================================
-
-    function setStyle(el, prop, value) {
-        value = String(value);
-
-        const currentValue =
-            el.style.getPropertyValue(prop);
-
-        const currentPriority =
-            el.style.getPropertyPriority(prop);
-
-        // 样式没有变化时，不进行任何写入
+    function restore(el, prop, old) {
         if (
-            currentValue === value &&
-            currentPriority === 'important'
+            el.style.getPropertyValue(prop) !== old.applied ||
+            el.style.getPropertyPriority(prop) !== 'important'
         ) {
-            return false;
-        }
-
-        if (!modified.has(el)) {
-            modified.set(el, new Map());
-        }
-
-        const styles = modified.get(el);
-
-        // 只在首次修改时保存原始样式
-        if (!styles.has(prop)) {
-            styles.set(prop, {
-                value: currentValue,
-                priority: currentPriority
-            });
-        }
-
-        el.style.setProperty(
-            prop,
-            value,
-            'important'
-        );
-
-        styleWriteCount++;
-
-        return true;
-    }
-
-    function restoreStyle(el, prop) {
-        const styles = modified.get(el);
-
-        if (!styles || !styles.has(prop)) {
             return;
         }
-
-        const old = styles.get(prop);
 
         if (old.value) {
             el.style.setProperty(
@@ -178,860 +188,785 @@
             el.style.removeProperty(prop);
         }
 
-        styles.delete(prop);
-
-        if (styles.size === 0) {
-            modified.delete(el);
-        }
-
-        styleWriteCount++;
+        stats.writes++;
     }
 
-    function restoreAll() {
-        for (const [el, styles] of [...modified]) {
-            for (const prop of [...styles.keys()]) {
-                restoreStyle(el, prop);
-            }
-        }
-
-        lastSignature = null;
-    }
-
-    // 获取脚本修改前的 order
-    function getOriginalOrder(el) {
-        const saved = modified.get(el)?.get('order');
-
-        if (saved) {
-            return Number(saved.value || 0);
-        }
-
-        return Number(
-            getComputedStyle(el).order || 0
-        );
-    }
-
-    // 清理不再参与排序的元素和属性
-    function cleanupStyles(desired) {
-        for (const [el, styles] of [...modified]) {
-            const wanted = desired.get(el);
-
-            for (const prop of [...styles.keys()]) {
-                if (
-                    !el.isConnected ||
-                    !wanted ||
-                    !wanted.has(prop)
-                ) {
-                    restoreStyle(el, prop);
+    function clearState(state) {
+        for (const entry of state.values()) {
+            for (const [el, props] of entry.styles) {
+                for (const [p, old] of props) {
+                    restore(el, p, old);
                 }
             }
         }
+
+        state.clear();
     }
 
-    function wantStyle(desired, el, prop, value) {
-        if (!desired.has(el)) {
-            desired.set(el, new Map());
-        }
+    function apply(entry, desired) {
 
-        desired.get(el).set(
-            prop,
-            String(value)
-        );
-    }
-
-    // =========================================================
-    // 4. Project group detection
-    // =========================================================
-
-    function findGroup(row) {
-        let item = row.closest(CONFIG.WRAP);
-
-        if (!item) return null;
-
-        for (
-            let depth = 0;
-            depth < CONFIG.MAX_DEPTH;
-            depth++
-        ) {
-            const parent = item.parentElement;
-
-            if (!parent) return null;
-
-            if (
-                parent === document.body ||
-                parent === document.documentElement ||
-                parent.matches('main, nav, aside')
-            ) {
-                return null;
+        // 恢复不再需要的样式
+        for (const [el, props] of entry.styles) {
+            for (const [p, old] of props) {
+                if (!desired.get(el)?.has(p)) {
+                    restore(el, p, old);
+                    props.delete(p);
+                }
             }
 
-            const children = [...parent.children];
+            if (!props.size) {
+                entry.styles.delete(el);
+            }
+        }
 
-            const projectItems = children.filter(
-                child => countProjects(child) === 1
-            );
+        // 仅写入实际发生变化的 CSS
+        for (const [el, props] of desired) {
+            for (const [p, v] of props) {
 
+                let saved = entry.styles.get(el);
+
+                if (!saved) {
+                    saved = new Map();
+                    entry.styles.set(el, saved);
+                }
+
+                let old = saved.get(p);
+
+                if (!old) {
+                    old = {
+                        value:
+                            el.style.getPropertyValue(p),
+
+                        priority:
+                            el.style.getPropertyPriority(p),
+
+                        computed:
+                            getComputedStyle(el)
+                                .getPropertyValue(p)
+                    };
+
+                    saved.set(p, old);
+                }
+
+                if (
+                    el.style.getPropertyValue(p) !== v ||
+                    el.style.getPropertyPriority(p) !== 'important'
+                ) {
+                    el.style.setProperty(
+                        p,
+                        v,
+                        'important'
+                    );
+
+                    stats.writes++;
+                }
+
+                old.applied = v;
+            }
+        }
+    }
+
+    // =====================================================
+    // 3. 缓存与增量排序引擎
+    // =====================================================
+
+    function update(state, found, mode, type) {
+
+        // 清理失效列表
+        for (const [parent, entry] of state) {
             if (
-                projectItems.length >= 2 &&
-                projectItems.includes(item) &&
-                countProjects(parent) === projectItems.length
+                !found.has(parent) ||
+                mode === 'off'
             ) {
-                return {
-                    parent,
-                    item
+                apply(entry, new Map());
+                state.delete(parent);
+            }
+        }
+
+        if (mode === 'off') return;
+
+        for (const [parent, items] of found) {
+
+            let entry = state.get(parent);
+
+            if (!entry) {
+                entry = {
+                    styles: new Map(),
+                    children: [],
+                    names: [],
+                    mode: null
                 };
+
+                state.set(parent, entry);
             }
 
-            if (countProjects(parent) !== 1) {
-                return null;
-            }
-
-            item = parent;
-        }
-
-        return null;
-    }
-
-    function collectProjects() {
-        const rows = [
-            ...document.querySelectorAll(CONFIG.ROW)
-        ];
-
-        const groups = new Map();
-
-        let matched = 0;
-
-        for (const row of rows) {
-            const name = getProjectName(row);
-
-            if (!name) continue;
-
-            const group = findGroup(row);
-
-            if (!group) continue;
-
-            const { parent, item } = group;
-
-            if (!groups.has(parent)) {
-                groups.set(parent, new Map());
-            }
-
-            groups.get(parent).set(item, {
-                id: getProjectId(row),
-                name
-            });
-
-            matched++;
-        }
-
-        return {
-            rows,
-            groups,
-            matched
-        };
-    }
-
-    // =========================================================
-    // 5. Project state signature
-    // =========================================================
-
-    function buildSignature(groups) {
-        const result = [mode];
-
-        for (const [parent, items] of groups) {
             const children = [...parent.children];
 
-            result.push([
-                getElementId(parent),
+            const names = children.map(
+                x => items.get(x)?.name ?? null
+            );
 
-                getComputedStyle(parent).display,
+            // 检查已应用样式是否完整
+            const intact = [...entry.styles].every(
+                ([el, ps]) =>
+                    [...ps].every(
+                        ([p, o]) =>
+                            el.style.getPropertyValue(p)
+                                === o.applied &&
+                            el.style.getPropertyPriority(p)
+                                === 'important'
+                    )
+            );
 
-                children.map(el => {
-                    const project = items.get(el);
-
-                    return [
-                        getElementId(el),
-                        getComputedStyle(el).display,
-                        project?.id || '',
-                        project?.name || ''
-                    ];
-                })
-            ]);
-        }
-
-        return JSON.stringify(result);
-    }
-
-    // 确认已应用的样式没有被 React 覆盖
-    function stylesIntact() {
-        for (const [el, styles] of modified) {
-            if (!el.isConnected) {
-                return false;
+            // 缓存命中：跳过整个列表的重复排序
+            if (
+                entry.mode === mode &&
+                children.length === entry.children.length &&
+                children.every(
+                    (x, i) =>
+                        x === entry.children[i] &&
+                        names[i] === entry.names[i]
+                ) &&
+                intact
+            ) {
+                stats.cacheHits++;
+                continue;
             }
 
-            for (const prop of styles.keys()) {
-                if (
-                    el.style.getPropertyPriority(prop) !==
-                    'important'
-                ) {
-                    return false;
+            const css = new WeakMap();
+
+            const original = (el, p) => {
+                const old = entry.styles.get(el)?.get(p);
+
+                if (old) return old.computed;
+
+                if (!css.has(el)) {
+                    css.set(el, getComputedStyle(el));
                 }
-            }
-        }
 
-        return true;
-    }
-
-    // =========================================================
-    // 6. Scroll protection
-    // =========================================================
-
-    function isScrolling() {
-        return (
-            performance.now() - lastScrollTime <
-            CONFIG.SCROLL_IDLE
-        );
-    }
-
-    function findScrollContainers(el) {
-        const result = new Set();
-
-        let node = el;
-
-        while (
-            node &&
-            node !== document.documentElement
-        ) {
-            const style = getComputedStyle(node);
-
-            const scrollable =
-                /auto|scroll|overlay/.test(
-                    style.overflowY
-                );
-
-            if (scrollable) {
-                result.add(node);
-            }
-
-            node = node.parentElement;
-        }
-
-        return result;
-    }
-
-    function captureScrollPositions(groups) {
-        const containers = new Set();
-
-        for (const parent of groups.keys()) {
-            for (
-                const el of findScrollContainers(parent)
-            ) {
-                containers.add(el);
-            }
-        }
-
-        return [...containers].map(el => ({
-            el,
-            top: el.scrollTop,
-            left: el.scrollLeft
-        }));
-    }
-
-    function restoreScrollPositions(positions) {
-        for (const position of positions) {
-            const { el, top, left } = position;
-
-            if (!el.isConnected) continue;
-
-            const maxTop = Math.max(
-                0,
-                el.scrollHeight - el.clientHeight
-            );
-
-            const targetTop = Math.min(
-                top,
-                maxTop
-            );
-
-            // 只有滚动位置确实发生变化时才恢复
-            if (
-                Math.abs(el.scrollTop - targetTop) > 1
-            ) {
-                el.scrollTop = targetTop;
-            }
-
-            if (
-                Math.abs(el.scrollLeft - left) > 1
-            ) {
-                el.scrollLeft = left;
-            }
-        }
-    }
-
-    function onUserScroll(event) {
-        const target = event.target;
-
-        if (!(target instanceof Element)) {
-            return;
-        }
-
-        // 仅记录与项目列表有关的滚动
-        if (
-            target.matches(CONFIG.WRAP) ||
-            target.closest(CONFIG.WRAP) ||
-            target.querySelector(CONFIG.ROW)
-        ) {
-            lastScrollTime = performance.now();
-        }
-    }
-
-    document.addEventListener(
-        'scroll',
-        onUserScroll,
-        {
-            capture: true,
-            passive: true
-        }
-    );
-
-    document.addEventListener(
-        'wheel',
-        onUserScroll,
-        {
-            capture: true,
-            passive: true
-        }
-    );
-
-    document.addEventListener(
-        'touchmove',
-        onUserScroll,
-        {
-            capture: true,
-            passive: true
-        }
-    );
-
-    // =========================================================
-    // 7. Layout preparation
-    // =========================================================
-
-    function prepareLayout(
-        parent,
-        children,
-        desired
-    ) {
-        const style = getComputedStyle(parent);
-
-        const savedDisplay =
-            modified.get(parent)?.get('display');
-
-        const convertedByScript =
-            Boolean(savedDisplay);
-
-        const display = convertedByScript
-            ? savedDisplay.value || 'block'
-            : style.display;
-
-        // display: contents 元素不能直接使用 order
-        if (
-            children.some(
-                el =>
-                    getComputedStyle(el).display ===
-                    'contents'
-            )
-        ) {
-            return false;
-        }
-
-        if (display === 'block') {
-            // 只转换纯项目列表，避免影响其他侧边栏内容
-            if (
-                children.some(
-                    el => countProjects(el) !== 1
-                )
-            ) {
-                return false;
-            }
-
-            wantStyle(
-                desired,
-                parent,
-                'display',
-                'flex'
-            );
-
-            wantStyle(
-                desired,
-                parent,
-                'flex-direction',
-                'column'
-            );
-
-            return true;
-        }
-
-        if (display.includes('flex')) {
-            return style.flexDirection === 'column';
-        }
-
-        if (display.includes('grid')) {
-            return true;
-        }
-
-        return false;
-    }
-
-    // =========================================================
-    // 8. Incremental sorting engine
-    // =========================================================
-
-    function sortProjects(
-        debug = false,
-        force = false
-    ) {
-        if (running) return;
-
-        if (mode === 'off') {
-            restoreAll();
-            return;
-        }
-
-        // 用户滚动时暂停自动排序
-        if (!force && isScrolling()) {
-            schedule();
-            return;
-        }
-
-        running = true;
-
-        try {
-            const {
-                rows,
-                groups,
-                matched
-            } = collectProjects();
-
-            const signature =
-                buildSignature(groups);
-
-            // 项目结构和名称均未变化时直接跳过
-            if (
-                !force &&
-                signature === lastSignature &&
-                stylesIntact()
-            ) {
-                skipCount++;
-                return;
-            }
+                return css.get(el).getPropertyValue(p);
+            };
 
             const desired = new Map();
 
-            const report = [];
+            const want = (el, p, v) => {
+                if (!desired.has(el)) {
+                    desired.set(el, new Map());
+                }
 
-            let sortedGroups = 0;
-            let sortedProjects = 0;
+                desired.get(el).set(p, String(v));
+            };
 
-            for (const [parent, items] of groups) {
-                const children = [...parent.children];
+            const pure = children.every(
+                x => items.has(x)
+            );
 
-                const original = children.filter(
-                    el => items.has(el)
+            const display = original(parent, 'display');
+
+            const contents = children.filter(
+                x => original(x, 'display') === 'contents'
+            );
+
+            let ok =
+                items.size >= 2 &&
+                !children.some(
+                    x => Number(original(x, 'order') || 0) !== 0
                 );
 
-                const display =
-                    getComputedStyle(parent).display;
+            // 防止跨项目聊天混排
+            if (
+                type === 'chat' &&
+                (
+                    parent.querySelector(P) ||
+                    new Set(
+                        [...items.values()].map(
+                            x => x.projectId
+                        )
+                    ).size !== 1
+                )
+            ) {
+                ok = false;
+            }
 
-                if (original.length < 2) {
-                    report.push({
-                        projects: original.length,
-                        display,
-                        status: 'Too few projects'
-                    });
+            if (contents.length && !pure) {
+                ok = false;
+            }
 
-                    continue;
+            // 适配 block / contents / flex / grid
+            if (['block', 'contents'].includes(display)) {
+                if (!pure) {
+                    ok = false;
+                } else {
+                    want(parent, 'display', 'flex');
+                    want(parent, 'flex-direction', 'column');
                 }
 
-                // 不覆盖网页原有的自定义 order
+            } else if (
+                ['flex', 'inline-flex'].includes(display)
+            ) {
                 if (
-                    children.some(
-                        el => getOriginalOrder(el) !== 0
-                    )
+                    original(parent, 'flex-direction') !== 'column'
                 ) {
-                    report.push({
-                        projects: original.length,
-                        display,
-                        status: 'Existing CSS order'
-                    });
-
-                    continue;
+                    ok = false;
                 }
 
-                if (
-                    !prepareLayout(
-                        parent,
-                        children,
-                        desired
-                    )
-                ) {
-                    report.push({
-                        projects: original.length,
-                        display,
-                        status: 'Unsupported layout'
-                    });
+            } else if (
+                !['grid', 'inline-grid'].includes(display)
+            ) {
+                ok = false;
+            }
 
-                    continue;
+            if (ok) {
+
+                // 处理 display: contents 包装层
+                for (const el of contents) {
+                    want(el, 'display', 'block');
                 }
 
-                const sorted = [...original].sort(
-                    (a, b) => {
-                        const result = collator.compare(
-                            items.get(a).name,
-                            items.get(b).name
+                const sorted = children
+                    .filter(x => items.has(x))
+                    .sort(
+                        (a, b) =>
+                            collator.compare(
+                                items.get(a).name,
+                                items.get(b).name
+                            ) * (mode === 'desc' ? -1 : 1)
+                    );
+
+                let i = 0;
+
+                children.forEach(
+                    (el, pos) => {
+                        want(
+                            items.has(el)
+                                ? sorted[i++]
+                                : el,
+                            'order',
+                            pos
                         );
-
-                        return mode === 'desc'
-                            ? -result
-                            : result;
                     }
                 );
 
-                let index = 0;
-
-                // 保持非项目元素原有位置
-                children.forEach((el, position) => {
-                    const target = items.has(el)
-                        ? sorted[index++]
-                        : el;
-
-                    wantStyle(
-                        desired,
-                        target,
-                        'order',
-                        position
-                    );
-                });
-
-                // 减少排序导致的浏览器滚动锚定跳变
-                wantStyle(
-                    desired,
+                want(
                     parent,
                     'overflow-anchor',
                     'none'
                 );
 
-                sortedGroups++;
-                sortedProjects += sorted.length;
-
-                report.push({
-                    projects: sorted.length,
-                    display,
-                    status: 'Sorted',
-                    first: items.get(sorted[0]).name,
-                    last: items.get(
-                        sorted[sorted.length - 1]
-                    ).name
-                });
-            }
-
-            // 保存实际滚动容器的位置
-            const positions =
-                captureScrollPositions(groups);
-
-            const writesBefore = styleWriteCount;
-
-            // 清理失效的 CSS 属性
-            cleanupStyles(desired);
-
-            // 增量应用 CSS，仅写入变化的属性
-            for (const [el, styles] of desired) {
-                for (const [prop, value] of styles) {
-                    setStyle(el, prop, value);
-                }
-            }
-
-            const writes =
-                styleWriteCount - writesBefore;
-
-            // 只有实际修改布局时才检查滚动位置
-            if (writes > 0) {
-                restoreScrollPositions(positions);
-                sortCount++;
             } else {
-                skipCount++;
+                desired.clear();
             }
 
-            // 使用修改后的布局生成缓存签名
-            lastSignature =
-                buildSignature(groups);
+            apply(entry, desired);
 
-            lastReport = {
-                version: CONFIG.VERSION,
-                mode,
-                detected: rows.length,
-                matched,
-                candidateGroups: groups.size,
-                sortedGroups,
-                sortedProjects,
-                currentWrites: writes,
-                totalWrites: styleWriteCount,
-                sortCount,
-                skipCount,
-                report
-            };
+            entry.children = children;
+            entry.names = names;
+            entry.mode = mode;
 
-            if (debug) {
-                showDiagnostics();
-            }
-
-        } catch (error) {
-            console.error(
-                '[ChatGPT Project Sorter]',
-                error
-            );
-
-            lastSignature = null;
-
-        } finally {
-            running = false;
+            report.push({
+                type,
+                count: items.size,
+                status: ok
+                    ? 'Sorted'
+                    : 'Unsupported layout'
+            });
         }
     }
 
-    // =========================================================
-    // 9. Debounced scheduling
-    // =========================================================
+    // =====================================================
+    // 4. 项目列表扫描
+    // =====================================================
 
-    function schedule() {
-        clearTimeout(timer);
+    function scanProjects() {
+        stats.projectScans++;
 
-        if (mode === 'off') return;
+        const rows = [
+            ...document.querySelectorAll(P)
+        ];
 
-        timer = setTimeout(() => {
-            timer = null;
+        update(
+            projectState,
 
-            if (isScrolling()) {
-                schedule();
-                return;
-            }
+            groups(
+                rows,
+                P,
+                null,
 
-            sortProjects();
+                r => r.closest(W),
 
-        }, CONFIG.DEBOUNCE);
-    }
+                r => ({
+                    name:
+                        text(r, '[data-marquee-content]') ||
+                        r.getAttribute(
+                            'data-app-action-sidebar-project-label'
+                        )
+                })
+            ),
 
-    // =========================================================
-    // 10. Filter relevant DOM mutations
-    // =========================================================
-
-    function containsProject(node) {
-        if (!(node instanceof Element)) {
-            return false;
-        }
-
-        return (
-            node.matches(CONFIG.ROW) ||
-            node.matches(CONFIG.WRAP) ||
-            Boolean(node.querySelector(CONFIG.ROW))
+            pm,
+            'project'
         );
     }
 
-    function isRelevantMutation(mutation) {
-        const target = mutation.target;
+    // =====================================================
+    // 5. 项目内部聊天局部扫描
+    // =====================================================
 
-        if (mutation.type === 'characterData') {
-            return Boolean(
-                target.parentElement
-                    ?.closest(CONFIG.ROW)
-            );
+    function scanChats(wrap) {
+        stats.chatScans++;
+
+        let state = chatStates.get(wrap);
+
+        if (!state) {
+            state = new Map();
+            chatStates.set(wrap, state);
         }
 
-        if (mutation.type === 'attributes') {
-            return (
-                target.matches(CONFIG.ROW) ||
-                Boolean(
-                    target.closest(CONFIG.ROW)
-                )
-            );
-        }
+        const owners = wrap.querySelectorAll(P);
 
-        if (mutation.type === 'childList') {
-            // 项目名称或项目行内部更新
-            if (
-                target instanceof Element &&
-                target.closest(CONFIG.ROW)
-            ) {
-                return true;
-            }
-
-            // 新建、删除、替换项目
-            for (const node of mutation.addedNodes) {
-                if (containsProject(node)) {
-                    return true;
-                }
-            }
-
-            for (const node of mutation.removedNodes) {
-                if (containsProject(node)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    const observer = new MutationObserver(
-        mutations => {
-            if (mode === 'off') return;
-
-            if (
-                mutations.some(isRelevantMutation)
-            ) {
-                schedule();
-            }
-        }
-    );
-
-    // =========================================================
-    // 11. Diagnostics
-    // =========================================================
-
-    function showDiagnostics() {
-        if (!lastReport) {
-            alert(
-                'ChatGPT Project Sorter\n\n' +
-                '暂无排序诊断数据。'
-            );
-
+        if (
+            owners.length !== 1 ||
+            cm === 'off'
+        ) {
+            clearState(state);
             return;
         }
 
-        const r = lastReport;
-
-        console.info(
-            '[ChatGPT Project Sorter]',
-            r
+        const owner = normalize(
+            owners[0].getAttribute(
+                'data-app-action-sidebar-project-id'
+            )
         );
 
-        console.table(r.report);
+        const rows = [
+            ...wrap.querySelectorAll(C)
+        ];
 
-        alert(
-            'ChatGPT Project Sorter v' +
-            CONFIG.VERSION + '\n\n' +
+        update(
+            state,
 
-            '排序模式：' + r.mode + '\n' +
+            groups(
+                rows,
+                C,
+                wrap,
 
-            '识别项目行：' + r.detected + '\n' +
+                r => r,
 
-            '匹配项目：' + r.matched + '\n' +
+                r => {
+                    const href =
+                        r.querySelector(L)
+                            ?.getAttribute('href') || '';
 
-            '候选排序组：' +
-            r.candidateGroups + '\n' +
+                    let url;
 
-            '成功排序组：' +
-            r.sortedGroups + '\n' +
+                    try {
+                        url = new URL(
+                            href,
+                            location.origin
+                        );
+                    } catch {
+                        return null;
+                    }
 
-            '成功排序项目：' +
-            r.sortedProjects + '\n\n' +
+                    const m =
+                        url.origin === location.origin &&
+                        url.pathname.match(
+                            /^\/g\/(g-p-[^/]+)\/c\/([^/]+)\/?$/
+                        );
 
-            '本次 CSS 写入：' +
-            r.currentWrites + '\n' +
+                    if (
+                        !m ||
+                        (
+                            owner &&
+                            owner !== normalize(m[1])
+                        )
+                    ) {
+                        return null;
+                    }
 
-            '累计 CSS 写入：' +
-            r.totalWrites + '\n' +
+                    return {
+                        projectId: m[1],
 
-            '实际布局更新次数：' +
-            r.sortCount + '\n' +
+                        name:
+                            text(
+                                r,
+                                T + ' [data-marquee-content]'
+                            ) ||
+                            text(r, T)
+                    };
+                }
+            ),
 
-            '跳过重复排序次数：' +
-            r.skipCount + '\n\n' +
-
-            '详细信息见控制台。'
+            cm,
+            'chat'
         );
     }
 
-    // =========================================================
-    // 12. Tampermonkey menu
-    // =========================================================
+    // =====================================================
+    // 6. 滚动位置保护
+    // =====================================================
 
-    function setMode(value) {
-        mode = value;
+    function scrollPositions() {
+        const set = new Set();
 
-        GM_setValue(
-            CONFIG.STORAGE_KEY,
-            value
-        );
-
-        clearTimeout(timer);
-
-        lastSignature = null;
-
-        if (mode === 'off') {
-            restoreAll();
-        } else {
-            sortProjects(false, true);
+        for (
+            const row of document.querySelectorAll(P)
+        ) {
+            for (
+                let n = row.parentElement;
+                n && !set.has(n);
+                n = n.parentElement
+            ) {
+                set.add(n);
+            }
         }
+
+        return [...set]
+            .filter(
+                n =>
+                    n.scrollHeight > n.clientHeight &&
+                    /auto|scroll|overlay/.test(
+                        getComputedStyle(n).overflowY
+                    )
+            )
+            .map(
+                n => [
+                    n,
+                    n.scrollTop,
+                    n.scrollLeft
+                ]
+            );
     }
 
-    GM_registerMenuCommand(
-        '项目排序：升序 A → Z',
-        () => setMode('asc')
-    );
+    // =====================================================
+    // 7. 主排序控制器
+    // =====================================================
 
-    GM_registerMenuCommand(
-        '项目排序：降序 Z → A',
-        () => setMode('desc')
-    );
+    function run(force = false) {
 
-    GM_registerMenuCommand(
-        '关闭排序并恢复默认',
-        () => setMode('off')
-    );
+        // 用户滚动期间暂停自动排序
+        if (
+            !force &&
+            performance.now() - lastScroll < SCROLL_IDLE
+        ) {
+            schedule();
+            return;
+        }
 
-    GM_registerMenuCommand(
-        '立即排序 / 诊断',
-        () => {
-            if (mode === 'off') {
-                alert('当前排序功能已关闭。');
-                return;
+        const start = performance.now();
+        const before = stats.writes;
+
+        report = [];
+
+        const positions = scrollPositions();
+
+        try {
+
+            // 仅在项目列表变化时重新扫描
+            if (projectDirty || force) {
+                projectDirty = false;
+
+                if (pm === 'off') {
+                    clearState(projectState);
+                } else {
+                    scanProjects();
+                }
             }
 
-            sortProjects(true, true);
+            // 清理已删除或关闭的项目状态
+            for (const [w, s] of chatStates) {
+                if (
+                    !w.isConnected ||
+                    cm === 'off'
+                ) {
+                    clearState(s);
+                    chatStates.delete(w);
+                }
+            }
+
+            // 聊天排序采用局部脏区域更新
+            if (cm !== 'off') {
+                const targets =
+                    allChats || force
+                        ? [...document.querySelectorAll(W)]
+                        : [...dirty];
+
+                for (const w of targets) {
+                    if (w.isConnected) {
+                        scanChats(w);
+                    }
+                }
+            }
+
+            allChats = false;
+            dirty.clear();
+
+        } catch (e) {
+            console.error(
+                '[Project Sorter]',
+                e
+            );
+
+            projectDirty = true;
+            allChats = true;
         }
-    );
 
-    GM_registerMenuCommand(
-        '清除缓存并重新排序',
-        () => {
-            lastSignature = null;
-            sortProjects(true, true);
+        // 只有 CSS 发生变化才恢复滚动位置
+        if (stats.writes !== before) {
+            for (
+                const [el, top, left] of positions
+            ) {
+                if (!el.isConnected) continue;
+
+                if (
+                    Math.abs(el.scrollTop - top) > 1
+                ) {
+                    el.scrollTop = top;
+                }
+
+                if (
+                    Math.abs(el.scrollLeft - left) > 1
+                ) {
+                    el.scrollLeft = left;
+                }
+            }
         }
-    );
 
-    // =========================================================
-    // 13. Initialization
-    // =========================================================
+        // 实际性能统计
+        stats.runs++;
 
-    observer.observe(document.body, {
+        stats.lastMs = +(
+            performance.now() - start
+        ).toFixed(2);
+
+        stats.maxMs = Math.max(
+            stats.maxMs,
+            stats.lastMs
+        );
+    }
+
+    // =====================================================
+    // 8. 调度机制
+    // =====================================================
+
+    function schedule() {
+
+        // 已存在任务时不重复创建
+        if (timer) return;
+
+        timer = setTimeout(() => {
+            timer = null;
+            run();
+        }, DEBOUNCE);
+    }
+
+    // =====================================================
+    // 9. 滚动事件监听
+    // =====================================================
+
+    for (
+        const type of [
+            'wheel',
+            'scroll',
+            'touchmove'
+        ]
+    ) {
+        document.addEventListener(
+            type,
+
+            e => {
+                const n = e.target;
+
+                if (
+                    n instanceof Element &&
+                    (
+                        n.closest(W) ||
+                        n.querySelector(P)
+                    )
+                ) {
+                    lastScroll = performance.now();
+                }
+            },
+
+            {
+                capture: true,
+                passive: true
+            }
+        );
+    }
+
+    // =====================================================
+    // 10. Dirty Set 脏区域追踪
+    // =====================================================
+
+    const contains = (n, s) =>
+        n instanceof Element &&
+        (
+            n.matches(s) ||
+            n.querySelector(s)
+        );
+
+    new MutationObserver(ms => {
+
+        let changed = false;
+
+        for (const m of ms) {
+
+            const el =
+                m.target instanceof Element
+                    ? m.target
+                    : m.target.parentElement;
+
+            if (!el) continue;
+
+            const wrap = el.closest(W);
+
+            const nodes =
+                m.type === 'childList'
+                    ? [
+                        ...m.addedNodes,
+                        ...m.removedNodes
+                    ]
+                    : [];
+
+            // 项目列表发生变化
+            if (
+                el.closest(P) ||
+                nodes.some(
+                    n =>
+                        contains(n, P) ||
+                        contains(n, W)
+                )
+            ) {
+                projectDirty = true;
+                changed = true;
+
+                if (!wrap) {
+                    allChats = true;
+                }
+            }
+
+            // 仅标记发生变化的项目聊天列表
+            if (
+                wrap &&
+                (
+                    el.closest(C) ||
+                    el.closest(P) ||
+                    nodes.some(
+                        n => contains(n, C)
+                    )
+                )
+            ) {
+                dirty.add(wrap);
+                changed = true;
+
+            } else if (
+                nodes.some(
+                    n => contains(n, W)
+                )
+            ) {
+                allChats = true;
+                changed = true;
+            }
+        }
+
+        if (
+            changed &&
+            (
+                pm !== 'off' ||
+                cm !== 'off'
+            )
+        ) {
+            schedule();
+        }
+
+    }).observe(document.body, {
         subtree: true,
         childList: true,
         characterData: true,
         attributes: true,
 
-        // 不监听 style 和 class，避免无关变化
-        // 以及脚本自身修改触发循环排序
         attributeFilter: [
-            CONFIG.LABEL,
-            CONFIG.ID,
+            'data-app-action-sidebar-project-label',
+            'data-app-action-sidebar-project-id',
+            'data-thread-title',
+            'data-sidebar-archive-chatgpt-id',
+            'href',
             'aria-expanded'
         ]
     });
 
-    console.info(
-        '[ChatGPT Project Sorter]',
-        'v' + CONFIG.VERSION,
-        'initialized',
-        'mode:', mode
+    // =====================================================
+    // 11. 独立排序设置
+    // =====================================================
+
+    function mode(key, v) {
+        if (key === PK) {
+            pm = v;
+            projectDirty = true;
+        } else {
+            cm = v;
+            allChats = true;
+        }
+
+        GM_setValue(key, v);
+
+        schedule();
+    }
+
+    // =====================================================
+    // 12. Tampermonkey 菜单
+    // =====================================================
+
+    for (
+        const [key, label] of [
+            [PK, '项目'],
+            [CK, '聊天']
+        ]
+    ) {
+        for (
+            const [v, name] of [
+                ['asc', '升序 A → Z'],
+                ['desc', '降序 Z → A'],
+                ['off', '默认顺序']
+            ]
+        ) {
+            GM_registerMenuCommand(
+                label + '排序：' + name,
+
+                () => mode(key, v)
+            );
+        }
+    }
+
+    GM_registerMenuCommand(
+        '全部重新排序 / 性能诊断',
+
+        () => {
+            run(true);
+
+            console.table(report);
+            console.table(stats);
+
+            alert(
+                'v3.3.0\n' +
+                JSON.stringify(stats, null, 2)
+            );
+        }
     );
+
+    GM_registerMenuCommand(
+        '关闭全部排序',
+
+        () => {
+            mode(PK, 'off');
+            mode(CK, 'off');
+        }
+    );
+
+    // =====================================================
+    // 13. 初始化
+    // =====================================================
 
     schedule();
 
